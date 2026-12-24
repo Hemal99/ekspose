@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
@@ -66,6 +67,8 @@ func (c *controller) processItem() bool {
 		return false
 	}
 
+	defer c.queue.Done(item)
+
 	defer c.queue.Forget(item) // To make sure same item will not processes twice
 
 	key, err := cache.MetaNamespaceKeyFunc(item)
@@ -116,22 +119,64 @@ func (c *controller) SyncDeployment(ns, name string) error {
 		},
 	}
 
-	_, err = c.clientset.CoreV1().Services(ns).Create(ctx, &svc, metav1.CreateOptions{})
+	serv, err := c.clientset.CoreV1().Services(ns).Create(ctx, &svc, metav1.CreateOptions{})
 
 	if err != nil {
-		fmt.Printf("creating service %s \n", err.Error())
+		return fmt.Errorf("creating service: %w", err)
 	}
 
 	// create ingress
-	return nil
+	return createIngress(ctx, c.clientset, serv)
+}
+
+func createIngress(ctx context.Context, client kubernetes.Interface, svc *corev1.Service) error {
+	pathType := netv1.PathTypePrefix
+
+	ingress := netv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      svc.Name,      // In Go, when you have a pointer to a struct (svc *corev1.Service), Go automatically dereferences the pointer when you use the dot (.) operator to access its fields.
+			Namespace: svc.Namespace, // is valid and idiomatic Go. Behind the scenes, the Go compiler treats svc.Name as (*svc).Name and svc.Namespace as (*svc).Namespace.
+			Annotations: map[string]string{
+				"nginx.ingress.kubernetes.io/rewrite-target": "/",
+			},
+		},
+		Spec: netv1.IngressSpec{
+			Rules: []netv1.IngressRule{
+				{
+					IngressRuleValue: netv1.IngressRuleValue{
+						HTTP: &netv1.HTTPIngressRuleValue{
+							Paths: []netv1.HTTPIngressPath{
+								{
+									Path:     fmt.Sprintf("/%s", svc.Name),
+									PathType: &pathType,
+									Backend: netv1.IngressBackend{
+										Service: &netv1.IngressServiceBackend{
+											Name: svc.Name,
+											Port: netv1.ServiceBackendPort{
+												Number: 80,
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	_, err := client.NetworkingV1().Ingresses(svc.Namespace).Create(ctx, &ingress, metav1.CreateOptions{})
+	return err
 }
 
 func depLabels(dep appsv1.Deployment) map[string]string {
 	return dep.Spec.Template.Labels
 }
 
-func (c *controller) handleAdd(obt interface{}) {
+func (c *controller) handleAdd(obj interface{}) {
 	fmt.Println("add was called")
+	c.queue.Add(obj)
 }
 
 func (c *controller) handleDel(obt interface{}) {
