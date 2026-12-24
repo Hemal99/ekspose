@@ -1,0 +1,139 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	appsinformers "k8s.io/client-go/informers/apps/v1"
+	"k8s.io/client-go/kubernetes"
+	applisters "k8s.io/client-go/listers/apps/v1"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+)
+
+type controller struct {
+	clientset     kubernetes.Interface
+	depLister     applisters.DeploymentLister
+	depCacheSyncd cache.InformerSynced
+	queue         workqueue.RateLimitingInterface
+}
+
+func NewController(clientset kubernetes.Interface, depInformer appsinformers.DeploymentInformer) *controller {
+	c := &controller{
+		clientset:     clientset,
+		depLister:     depInformer.Lister(),
+		depCacheSyncd: depInformer.Informer().HasSynced,
+		queue:         workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "ekspose"),
+	}
+
+	depInformer.Informer().AddEventHandler(
+		cache.ResourceEventHandlerFuncs{
+			AddFunc:    c.handleAdd,
+			DeleteFunc: c.handleDel,
+		},
+	)
+
+	return c
+
+}
+
+func (c *controller) run(ch <-chan struct{}) {
+	fmt.Println("Starting controller")
+	if !cache.WaitForCacheSync(ch, c.depCacheSyncd) {
+		fmt.Printf("waiting for ache to be synced\n")
+	}
+
+	go wait.Until(c.worker, 1*time.Second, ch)
+
+	<-ch
+}
+
+func (c *controller) worker() {
+
+	for c.processItem() {
+
+	}
+}
+
+func (c *controller) processItem() bool {
+	item, shutdown := c.queue.Get()
+	if shutdown {
+		return false
+	}
+
+	defer c.queue.Forget(item) // To make sure same item will not processes twice
+
+	key, err := cache.MetaNamespaceKeyFunc(item)
+	if err != nil {
+		fmt.Println("splitting key into namespace and name %s \n", err.Error())
+		return false
+	}
+
+	ns, name, err := cache.SplitMetaNamespaceKey(key)
+
+	if err != nil {
+		fmt.Printf("Splitting key into namespace and name %s\n", err.Error())
+	}
+
+	err = c.SyncDeployment(ns, name)
+
+	if err != nil {
+		fmt.Printf("Sync Deployment Error  %s\n", err.Error())
+
+	}
+
+	return true
+
+}
+
+func (c *controller) SyncDeployment(ns, name string) error {
+	ctx := context.Background()
+
+	dep, err := c.depLister.Deployments(ns).Get(name) // dep type is (var dep *appsv1.Deployment) - In a type: var dep *appsv1.Deployment (A Pointer) When * is placed in front of a type, it means pointer.
+	if err != nil {
+		fmt.Printf("creating service %s \n", err.Error())
+	}
+
+	// create service
+	svc := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dep.Name,
+			Namespace: ns,
+		},
+		Spec: corev1.ServiceSpec{
+			Selector: depLabels(*dep), // In an expression: depLabels(*dep) (Dereferencing) -When * is placed in front of a variable, it means dereference (i.e., "go to that memory address and grab the actual value stored there").
+			Ports: []corev1.ServicePort{
+				corev1.ServicePort{
+					Name: "http",
+					Port: 80,
+				},
+			},
+		},
+	}
+
+	_, err = c.clientset.CoreV1().Services(ns).Create(ctx, &svc, metav1.CreateOptions{})
+
+	if err != nil {
+		fmt.Printf("creating service %s \n", err.Error())
+	}
+
+	// create ingress
+	return nil
+}
+
+func depLabels(dep appsv1.Deployment) map[string]string {
+	return dep.Spec.Template.Labels
+}
+
+func (c *controller) handleAdd(obt interface{}) {
+	fmt.Println("add was called")
+}
+
+func (c *controller) handleDel(obt interface{}) {
+	fmt.Println("Del was called")
+}
