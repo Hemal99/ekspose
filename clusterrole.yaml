@@ -9,11 +9,13 @@ rules:
   - services
   verbs:
   - create
+  - delete
 - apiGroups:
   - apps
   resources:
   - deployments
   verbs:
+  - get
   - list
   - watch
 - apiGroups:
@@ -22,4 +24,4 @@ rules:
   - ingresses
   verbs:
   - create
-  
+  - delete
