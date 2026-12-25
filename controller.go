@@ -8,6 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
@@ -81,6 +82,24 @@ func (c *controller) processItem() bool {
 
 	if err != nil {
 		fmt.Printf("Splitting key into namespace and name %s\n", err.Error())
+	}
+
+	// Check if the Deployment still exists in the local cache
+	_, err = c.depLister.Deployments(ns).Get(name)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// Deployment was deleted -> run delete logic
+			if err := c.syncDelete(ns, name); err != nil {
+				fmt.Printf("syncDelete error: %s\n", err.Error())
+				c.queue.AddRateLimited(item) // retry on transient errors
+				return true
+			}
+			c.queue.Forget(item)
+			return true
+		}
+		// Some other unexpected cache error
+		fmt.Printf("getting deployment from lister: %s\n", err.Error())
+		return true
 	}
 
 	err = c.SyncDeployment(ns, name)
@@ -179,6 +198,49 @@ func (c *controller) handleAdd(obj interface{}) {
 	c.queue.Add(obj)
 }
 
-func (c *controller) handleDel(obt interface{}) {
+func (c *controller) handleDel(obj interface{}) {
 	fmt.Println("Del was called")
+	c.queue.Add(obj)
+
+}
+
+func (c *controller) syncDelete(ns, name string) error {
+	ctx := context.Background()
+
+	// Delete the Ingress
+	err := c.clientset.NetworkingV1().Ingresses(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting ingress: %w", err)
+	}
+
+	// Delete the Service
+	err = c.clientset.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting service: %w", err)
+	}
+
+	fmt.Printf("deleted service and ingress for %s/%s\n", ns, name)
+	return nil
+}
+
+func (c *controller) deleteIngress(ns, name string) error {
+	ctx := context.Background()
+
+	err := c.clientset.NetworkingV1().Ingresses(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil {
+		return fmt.Errorf("deleting ingress: %w", err)
+	}
+
+	return nil
+}
+
+func (c *controller) deleteService(ns, name string) error {
+	ctx := context.Background()
+
+	err := c.clientset.CoreV1().Services(ns).Delete(ctx, name, metav1.DeleteOptions{})
+	if err != nil {
+		return fmt.Errorf("deleting service: %w", err)
+	}
+
+	return nil
 }
